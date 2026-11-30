@@ -603,8 +603,40 @@ def elegir_pool_rotacion(enfriamientos: dict[str, float], turno: int, pools: tup
     return disponibles + en_pausa
 
 
+NIVEL_RECETA_VALIDA, PESO_RECETA_VALIDA = "destilado_maestro_53", 1.35
+NIVEL_RECETA_INVALIDA, PESO_RECETA_INVALIDA = "destilado_api_invalida", 0.80
+_VALIDADOR_API = None
+
+
+def _validador_api_53():
+    """``validar(texto)`` de amatista-nucleo-blender (API real de Blender 5.3), o None si no está disponible.
+
+    Se busca en AMATISTA_NUCLEO_DIR o en el repo hermano ../amatista-nucleo-blender. Si falta, la inyección sigue
+    como antes y la validación nocturna (nucleo_rag.validacion_nocturna) corrige después.
+    """
+    global _VALIDADOR_API
+    if _VALIDADOR_API is None:
+        raiz = Path(os.environ.get("AMATISTA_NUCLEO_DIR") or Path(__file__).resolve().parents[2] / "amatista-nucleo-blender")
+        try:
+            if str(raiz) not in sys.path:
+                sys.path.insert(0, str(raiz))
+            from nucleo_rag.validador_api_53 import RUTA_API, validar
+
+            _VALIDADOR_API = validar if RUTA_API.exists() else False
+        except Exception:
+            _VALIDADOR_API = False
+        if _VALIDADOR_API is False:
+            print("[aviso] validador_api_53 no disponible: las recetas se inyectan sin validar API 5.3", flush=True)
+    return _VALIDADOR_API or None
+
+
 def inyectar_recetas_en_sqlite_d(registros_aceptados: list[dict], ruta_sqlite: Path | None = None) -> int:
-    """Inyecta en D:\\Amatista_Nucleo_RAG\\indices\\nucleo_conocimiento.sqlite el fragmento destilado receta_53."""
+    """Inyecta en D:\\Amatista_Nucleo_RAG\\indices\\nucleo_conocimiento.sqlite el fragmento destilado receta_53.
+
+    Antes de inyectar valida la receta contra la API real de Blender 5.3: si cita API inexistente
+    (p. ej. ``scene.node_tree`` o ``BLENDER_EEVEE_NEXT``) entra como ``destilado_api_invalida`` con peso 0.80
+    en lugar de ``destilado_maestro_53`` con 1.35, y no sube el peso de su documento.
+    """
     import contextlib
     import sqlite3
 
@@ -612,6 +644,7 @@ def inyectar_recetas_en_sqlite_d(registros_aceptados: list[dict], ruta_sqlite: P
     if not sq.is_file() or not registros_aceptados:
         return 0
 
+    validar = _validador_api_53()
     inyectados = 0
     with contextlib.closing(sqlite3.connect(str(sq), timeout=45.0)) as conn:
         conn.row_factory = sqlite3.Row
@@ -638,6 +671,15 @@ def inyectar_recetas_en_sqlite_d(registros_aceptados: list[dict], ruta_sqlite: P
             texto_frag = f"### Receta Destilada Blender 5.3 ({comp53})\n\n{receta}"
             texto_ctx = f"[{fuente} | Blender 5.3 | {titulo} | Receta 5.3]\n{texto_frag}"
 
+            validacion = None
+            nivel, peso = NIVEL_RECETA_VALIDA, PESO_RECETA_VALIDA
+            if validar is not None:
+                r = validar(texto_frag)
+                validacion = {"estado": r.estado, "errores": [e.detalle for e in r.errores],
+                              "referencias": r.referencias, "verificadas": r.verificadas}
+                if r.errores:
+                    nivel, peso = NIVEL_RECETA_INVALIDA, PESO_RECETA_INVALIDA
+
             conn.execute(
                 """
                 INSERT INTO fragmentos (
@@ -645,14 +687,15 @@ def inyectar_recetas_en_sqlite_d(registros_aceptados: list[dict], ruta_sqlite: P
                     texto, texto_contextual, operadores_bpy, tiene_codigo,
                     nivel_confianza, peso_confianza, version_blender, dominio,
                     prioridad_vector, tiene_vector
-                ) VALUES (?, ?, 999, ?, ?, 'Receta Destilada Blender 5.3', ?, ?, ?, '', 0, 'destilado_maestro_53', 1.35, ?, ?, 0, 0)
+                ) VALUES (?, ?, 999, ?, ?, 'Receta Destilada Blender 5.3', ?, ?, ?, '', 0, ?, ?, ?, ?, 0, 0)
                 ON CONFLICT(clave_unica) DO UPDATE SET
                     texto = excluded.texto,
                     texto_contextual = excluded.texto_contextual,
-                    peso_confianza = 1.35,
+                    nivel_confianza = excluded.nivel_confianza,
+                    peso_confianza = excluded.peso_confianza,
                     prioridad_vector = 0
                 """,
-                (clave_u, did, fuente, titulo, url, texto_frag, texto_ctx, ver, dom),
+                (clave_u, did, fuente, titulo, url, texto_frag, texto_ctx, nivel, peso, ver, dom),
             )
             try:
                 meta = json.loads(row["metadatos_json"] or "{}")
@@ -660,9 +703,13 @@ def inyectar_recetas_en_sqlite_d(registros_aceptados: list[dict], ruta_sqlite: P
                 meta = {}
             meta["receta_53_modelo"] = reg.get("modelo")
             meta["compatibilidad_53"] = comp53
+            if validacion is not None:
+                meta["validacion_api_53"] = validacion
+            # Una receta con API inexistente no sube la confianza de su documento.
+            sube_doc = 1.30 if nivel == NIVEL_RECETA_VALIDA else 0.0
             conn.execute(
-                "UPDATE documentos SET metadatos_json = ?, peso_confianza = MAX(peso_confianza, 1.30) WHERE doc_id = ?",
-                (json.dumps(meta, ensure_ascii=False), did),
+                "UPDATE documentos SET metadatos_json = ?, peso_confianza = MAX(peso_confianza, ?) WHERE doc_id = ?",
+                (json.dumps(meta, ensure_ascii=False), sube_doc, did),
             )
             inyectados += 1
         conn.commit()

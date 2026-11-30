@@ -116,3 +116,39 @@ def test_empaquetado_y_rotacion_multipool_e_inyeccion_sqlite(tmp_path):
         ruta_sqlite=sq,
     )
     assert n_iny == 1
+
+
+def test_inyeccion_valida_api_53_antes_de_inyectar(tmp_path):
+    """Una receta con API inexistente en Blender 5.3 entra con nivel bajo y no sube su documento."""
+    import json
+    import sqlite3
+
+    import pytest
+
+    if B._validador_api_53() is None:
+        pytest.skip("validador_api_53 o su volcado de la API no están disponibles")
+    sq = tmp_path / "rag.sqlite"
+    con = sqlite3.connect(str(sq))
+    con.executescript(
+        """
+        CREATE TABLE documentos (doc_id TEXT PRIMARY KEY, fuente TEXT, titulo TEXT, url TEXT, version_blender TEXT, dominio TEXT, peso_confianza REAL, metadatos_json TEXT);
+        CREATE TABLE fragmentos (frag_id INTEGER PRIMARY KEY AUTOINCREMENT, clave_unica TEXT UNIQUE, doc_id TEXT, orden INTEGER, fuente TEXT, titulo TEXT, seccion TEXT, url TEXT, texto TEXT, texto_contextual TEXT, operadores_bpy TEXT, tiene_codigo INTEGER, nivel_confianza TEXT, peso_confianza REAL, version_blender TEXT, dominio TEXT, prioridad_vector INTEGER, tiene_vector INTEGER);
+        INSERT INTO documentos VALUES ('mala', 'blender-stackexchange', 'Compositor', '', '5.3', 'render', 1.0, '{}');
+        INSERT INTO documentos VALUES ('buena', 'blender-manual', 'Raytracing', '', '5.3', 'render', 1.0, '{}');
+        """
+    )
+    con.commit()
+    relleno = " Ajusta los parámetros del nodo y verifica el resultado en el visor antes de renderizar la escena final."
+    n = B.inyectar_recetas_en_sqlite_d([
+        {"doc_id": "mala", "decision": "aceptar", "compatibilidad_53": "migrado_rosetta_5_3",
+         "receta_53": "Con bpy habilita bpy.context.scene.use_nodes = True y accede a tree = bpy.context.scene.node_tree para añadir nodos." + relleno},
+        {"doc_id": "buena", "decision": "aceptar", "compatibilidad_53": "vigente_5_3",
+         "receta_53": "Con bpy activa bpy.context.scene.eevee.use_raytracing = True y bpy.context.scene.render.engine = 'BLENDER_EEVEE'." + relleno},
+    ], ruta_sqlite=sq)
+    assert n == 2
+    filas = dict(con.execute("SELECT doc_id, nivel_confianza || '|' || peso_confianza FROM fragmentos").fetchall())
+    assert filas["mala"] == "destilado_api_invalida|0.8" and filas["buena"] == "destilado_maestro_53|1.35"
+    docs = {d: (p, json.loads(m)) for d, p, m in con.execute("SELECT doc_id, peso_confianza, metadatos_json FROM documentos")}
+    assert docs["mala"][0] == 1.0 and docs["buena"][0] == 1.3          # la inválida no sube su documento
+    assert "Scene.node_tree" in docs["mala"][1]["validacion_api_53"]["errores"][0]
+    con.close()
