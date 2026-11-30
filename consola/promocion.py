@@ -74,14 +74,21 @@ def promover(consola, fuente, destino, config, raiz, simular=False, fecha=None):
     """fuente: la colección `documentos` (solo lectura). destino: la colección auditada. Devuelve el resumen."""
     comprobar_destino(getattr(destino, 'name', config.get('coleccion_promocion', DESTINO_POR_OMISION)))
     fecha = fecha or ahora()
-    aprobados = [d for d in consola.registro() if d['estado'] == 'aprobado']
+    # Los retirados por revisión (colección conocimiento_retirado, junto al destino) no se vuelven a promover.
+    base = getattr(destino, 'database', None)
+    retirados = {d['doc_id'] for d in base['conocimiento_retirado'].find({}, {'_id': 0, 'doc_id': 1})} if base is not None else set()
+    aprobados = [d for d in consola.registro() if d['estado'] == 'aprobado' and d['doc_id'] not in retirados]
     ids = [d['doc_id'] for d in aprobados]
     originales = {d['doc_id']: d for d in fuente.find({'doc_id': {'$in': ids}}, {'_id': 0})}
     resultados = {}
     for n in {d['lote'] for d in aprobados}:
         for r in consola.resultados(n):
             resultados[r.get('doc_id')] = r
-    existentes = {d['doc_id']: d for d in destino.find({}, {'_id': 0, 'doc_id': 1, 'auditoria.vigente': 1})}
+    # Solo cuenta como «suyo» lo que promovió esta puerta: lo de otras puertas (agente_curador…) no se retira desde aquí.
+    todos = {d['doc_id']: d for d in destino.find({}, {'_id': 0, 'doc_id': 1, 'auditoria.vigente': 1, 'auditoria.puerta': 1})}
+    existentes = {i: d for i, d in todos.items() if (d.get('auditoria') or {}).get('puerta', PUERTA) == PUERTA}
+    ajenos = {i for i in todos if i not in existentes}          # ya promovidos por otra puerta: no se pisa su rastro
+    aprobados = [d for d in aprobados if d['doc_id'] not in ajenos]
     nuevos = actualizados = 0
     faltan = []
     for d in aprobados:
