@@ -152,3 +152,30 @@ def test_inyeccion_valida_api_53_antes_de_inyectar(tmp_path):
     assert docs["mala"][0] == 1.0 and docs["buena"][0] == 1.3          # la inválida no sube su documento
     assert "Scene.node_tree" in docs["mala"][1]["validacion_api_53"]["errores"][0]
     con.close()
+
+
+def test_inyeccion_mongo_respeta_retirados_y_upsert():
+    """Verifica que inyectar_recetas_en_mongo escriba solo aceptadas largas y omita retirados."""
+    llamadas = []
+
+    class _ColFalsa:
+        def update_one(self, filtro, update, upsert=False):
+            llamadas.append((filtro, update, upsert))
+
+    receta_ok = "Problema: extruir malla en Blender 5.3. Solución: usar GeometryNodeExtrudeMesh con Offset Scale 0.05 en modo Faces para mantener topología limpia."
+    n = B.inyectar_recetas_en_mongo(
+        [
+            {"doc_id": "d_ok", "decision": "aceptar", "modelo": "gemini-3.5-flash-lite", "compatibilidad_53": "vigente_5_3", "receta_53": receta_ok},
+            {"doc_id": "d_ret", "decision": "aceptar", "modelo": "gemini-3.5-flash-lite", "compatibilidad_53": "vigente_5_3", "receta_53": receta_ok},
+            {"doc_id": "d_rech", "decision": "rechazar", "modelo": "gemini-3.5-flash-lite", "receta_53": ""},
+        ],
+        {"d_ok": {"doc_id": "d_ok", "fuente": "blender-manual", "titulo": "Extrude", "url": "https://x", "texto": "contenido"}},
+        _ColFalsa(),
+        retirados={"d_ret"},
+    )
+    assert n == 1
+    assert len(llamadas) == 1
+    filtro, upd, upsert = llamadas[0]
+    assert filtro == {"doc_id": "d_ok"} and upsert is True
+    assert upd["$set"]["receta_53"] == receta_ok
+    assert upd["$setOnInsert"]["auditoria"]["puerta"] == "amatista-ia/laboratorio_24h"

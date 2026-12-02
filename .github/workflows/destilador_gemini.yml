@@ -1,0 +1,101 @@
+name: Destilador Gemini 5.3 (API Google)
+
+# Ejecuta el destilador multi-pool de Gemini sobre los documentos públicos pendientes en MongoDB Atlas
+# (conocimiento_3d.documentos -> conocimiento_3d.conocimiento_auditado), sin depender de la VM ni del PC local.
+on:
+  schedule:
+    - cron: '17 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      minutos:
+        description: "Duración máxima de la corrida en minutos (máx. 45)"
+        default: "35"
+      docs_por_llamada:
+        description: "Documentos empaquetados por llamada a Gemini"
+        default: "8"
+      pausa_ms:
+        description: "Pausa entre llamadas en milisegundos"
+        default: "8500"
+      una_vez_paquete:
+        description: "Ejecutar solo 1 paquete de prueba y terminar"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: destilador-gemini-53
+  cancel-in-progress: false
+
+jobs:
+  destilar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependencias mínimas
+        run: python -m pip install --upgrade pip && pip install pymongo pyyaml pytest
+
+      - name: Ejecutar pruebas sin red del laboratorio
+        run: pytest laboratorio_24h/test_banco_limites.py -q
+
+      - name: Ejecutar destilador Gemini (Multi-Pool -> MongoDB Atlas)
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          MONGO_URI_LECTURA: ${{ secrets.MONGO_URI_LECTURA }}
+          MONGO_URI_PROMOCION: ${{ secrets.MONGO_URI_PROMOCION }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          MONGO_DATABASE: conocimiento_3d
+          INPUT_MINUTOS: ${{ github.event.inputs.minutos || '35' }}
+          INPUT_DOCS: ${{ github.event.inputs.docs_por_llamada || '8' }}
+          INPUT_PAUSA: ${{ github.event.inputs.pausa_ms || '8500' }}
+          INPUT_UNA_VEZ: ${{ github.event.inputs.una_vez_paquete || 'false' }}
+        run: |
+          HOURS=$(python -c "m=min(45.0, max(1.0, float('${INPUT_MINUTOS}'))); print(round(m/60.0, 4))")
+          EXTRA=""
+          if [ "${INPUT_UNA_VEZ}" = "true" ]; then
+            EXTRA="--una-vez-paquete"
+          fi
+          python laboratorio_24h/banco_limites.py \
+            --modo ciclo-24h \
+            --horas "${HOURS}" \
+            --docs-por-llamada "${INPUT_DOCS}" \
+            --pausa-ms "${INPUT_PAUSA}" \
+            --salir-si-vacio ${EXTRA}
+
+      - name: Publicar resumen de corrida
+        if: always()
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+          p = Path("laboratorio_24h/resultados/ciclo_24h/estado_ciclo_24h.json")
+          print("## Resumen Destilador Gemini 5.3")
+          if p.is_file():
+              d = json.loads(p.read_text(encoding="utf-8"))
+              print(f"- **Actividad:** {d.get('actividad')}")
+              print(f"- **Procesados en esta corrida:** {d.get('total_procesados', 0)}")
+              print(f"- **Decisiones:** `{d.get('decisiones')}`")
+              print(f"- **Recetas escritas en MongoDB:** {d.get('recetas_53_inyectadas_mongo', 0)}")
+              print(f"- **Errores 429:** {d.get('errores_429', 0)}")
+              print(f"- **Por modelo:** `{d.get('por_modelo')}`")
+          else:
+              print("No se generó estado_ciclo_24h.json.")
+          PY
+
+      - name: Subir lotes y estado como artefacto
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lotes-gemini-${{ github.run_id }}
+          path: laboratorio_24h/resultados/ciclo_24h/
+          if-no-files-found: ignore
+          retention-days: 30

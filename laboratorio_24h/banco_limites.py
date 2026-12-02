@@ -27,13 +27,12 @@ from pathlib import Path
 
 import yaml
 
-# [REVISION-BUG] Ruta absoluta de este equipo: el laboratorio no funciona en otra computadora ni si se mueve amatista-ia.
-RAIZ_AMATISTA_IA = Path(r"C:\Users\KANEDA\.gemini\antigravity\scratch\amatista-ia")
+RAIZ_AMATISTA_IA = Path(os.environ.get("AMATISTA_IA_DIR") or Path(__file__).resolve().parent.parent)
 CONTROL_C1 = RAIZ_AMATISTA_IA / "control" / "conjunto_c1.jsonl"
 CLAVE_C1 = RAIZ_AMATISTA_IA / "control" / "clave_c1.yml"
 LOCAL_V3_C1 = RAIZ_AMATISTA_IA / "control" / "resultados" / "prueba_revisor_v3_control.json"
 CANON_CACHE_LOCAL = RAIZ_AMATISTA_IA / "salidas" / "canon_local.json"
-SALIDA_DIR = Path(__file__).resolve().parent / "resultados"
+SALIDA_DIR = Path(os.environ.get("AMATISTA_SALIDA_DIR") or (Path(__file__).resolve().parent / "resultados"))
 
 
 def _leer_vars_env(rutas: list[Path], nombres: tuple[str, ...]) -> dict[str, str]:
@@ -716,6 +715,58 @@ def inyectar_recetas_en_sqlite_d(registros_aceptados: list[dict], ruta_sqlite: P
     return inyectados
 
 
+def inyectar_recetas_en_mongo(
+    registros_aceptados: list[dict],
+    docs_por_id: dict[str, dict],
+    col_destino,
+    retirados: set[str] | None = None,
+) -> int:
+    """Persiste recetas destiladas `receta_53` en MongoDB (`conocimiento_auditado`), respetando `conocimiento_retirado`."""
+    if col_destino is None or not registros_aceptados:
+        return 0
+    excluidos = retirados or set()
+    ahora = time.strftime("%Y-%m-%d %H:%M:%S")
+    escritos = 0
+    for reg in registros_aceptados:
+        receta = str(reg.get("receta_53") or "").strip()
+        if reg.get("decision") != "aceptar" or len(receta.split()) < 20:
+            continue
+        did = str(reg.get("doc_id") or "")
+        if not did or did in excluidos:
+            continue
+        orig = docs_por_id.get(did) or {}
+        comp53 = str(reg.get("compatibilidad_53") or "vigente_5_3")
+        modelo = str(reg.get("modelo") or "")
+        set_campos = {
+            "receta_53": receta,
+            "compatibilidad_53": comp53,
+            "receta_53_modelo": modelo,
+            "receta_53_actualizado_en": ahora,
+        }
+        on_insert = {
+            "doc_id": did,
+            "fuente": orig.get("fuente") or reg.get("fuente") or "",
+            "titulo": orig.get("titulo") or reg.get("titulo") or "",
+            "url": orig.get("url") or reg.get("url") or "",
+            "licencia": orig.get("licencia") or reg.get("licencia") or "CC-BY-SA-4.0",
+            "texto": orig.get("texto") or "",
+            "auditoria": {
+                "vigente": True,
+                "puerta": "amatista-ia/laboratorio_24h",
+                "promovido_en": ahora,
+                "decision_ia": "aceptar",
+                "modelo": modelo,
+            },
+        }
+        col_destino.update_one(
+            {"doc_id": did},
+            {"$set": set_campos, "$setOnInsert": on_insert},
+            upsert=True,
+        )
+        escritos += 1
+    return escritos
+
+
 def ordenar_documentos_pesados(docs: list[dict], ya_vistos: set[str]) -> list[dict]:
     """Filtra fuentes públicas verificadas no procesadas y prioriza la documentación más densa/pesada."""
     elegibles = [
@@ -751,15 +802,17 @@ def modo_ciclo_24h(
     palabras_max: int = 650,
     docs_por_llamada: int = 8,
     una_vez_paquete: bool = False,
+    salir_si_vacio: bool = False,
 ) -> int:
-    """Ciclo continuo Multi-Pool (4 modelos en rotación) + Micro-Batching (8 docs/llamada) hacia D:\\."""
+    """Ciclo continuo Multi-Pool (4 modelos en rotación) + Micro-Batching (8 docs/llamada) sobre D:\\ y/o MongoDB Atlas."""
     import contextlib
     import sqlite3
     from pymongo import MongoClient
 
     rutas_env = [Path(__file__).resolve().parent / ".env", RAIZ_AMATISTA_IA / ".env"]
-    cfg = _leer_vars_env(rutas_env, ("MONGO_URI_LECTURA", "MONGO_DATABASE"))
+    cfg = _leer_vars_env(rutas_env, ("MONGO_URI_LECTURA", "MONGO_URI_PROMOCION", "MONGO_DATABASE"))
     uri = cfg.get("MONGO_URI_LECTURA")
+    uri_promo = cfg.get("MONGO_URI_PROMOCION")
     db_nombre = cfg.get("MONGO_DATABASE") or "conocimiento_3d"
 
     canon, origen_canon = cargar_canon_supabase()
@@ -805,9 +858,23 @@ def modo_ciclo_24h(
 
     ruta_sq = RUTA_DISCO_RAG_D / "indices" / "nucleo_conocimiento.sqlite"
 
+    cli_mongo = MongoClient(uri, serverSelectionTimeoutMS=15000) if uri else None
+    cli_promo = MongoClient(uri_promo, serverSelectionTimeoutMS=15000) if uri_promo else None
+    col_destino_mongo = cli_promo[db_nombre]["conocimiento_auditado"] if cli_promo is not None else None
+    retirados_mongo: set[str] = set()
+    if cli_mongo is not None:
+        try:
+            retirados_mongo = {
+                str(d["doc_id"])
+                for d in cli_mongo[db_nombre]["conocimiento_retirado"].find({}, {"_id": 0, "doc_id": 1})
+                if d.get("doc_id")
+            }
+        except Exception:
+            retirados_mongo = set()
+
     def cargar_ya_destilados() -> set[str]:
-        """doc_id que ya tienen evaluación/receta_53 de Gemini."""
-        vistos: set[str] = set()
+        """doc_id que ya tienen evaluación/receta_53 de Gemini (local, D:\\ y MongoDB) o fueron retirados."""
+        vistos: set[str] = set(retirados_mongo)
         for p in sorted(carpeta.glob("lote_api_*.jsonl")):
             for linea in p.read_text(encoding="utf-8", errors="ignore").splitlines():
                 if linea.strip():
@@ -825,6 +892,16 @@ def modo_ciclo_24h(
                     ):
                         if did_r:
                             vistos.add(str(did_r))
+            except Exception:
+                pass
+        if cli_mongo is not None:
+            try:
+                for d_m in cli_mongo[db_nombre]["conocimiento_auditado"].find(
+                    {"receta_53": {"$nin": [None, ""]}},
+                    {"_id": 0, "doc_id": 1},
+                ):
+                    if d_m.get("doc_id"):
+                        vistos.add(str(d_m["doc_id"]))
             except Exception:
                 pass
         return vistos
@@ -903,7 +980,6 @@ def modo_ciclo_24h(
     enfriamientos: dict[str, float] = {}
     turno_pool = 0
     fin_ts = time.time() + horas * 3600.0
-    cli_mongo = MongoClient(uri, serverSelectionTimeoutMS=15000) if uri else None
 
     def guardar_estado(act: str) -> None:
         estado["actividad"] = act
@@ -924,7 +1000,7 @@ def modo_ciclo_24h(
             estado["disponibles_sin_revisar"] = len(cola)
             if not cola:
                 guardar_estado("al día (0 sin receta_53) · vigilando nuevos lotes de la VM cada 60 s")
-                if una_vez_paquete:
+                if una_vez_paquete or salir_si_vacio:
                     break
                 time.sleep(min(60.0, max(fin_ts - time.time(), 1.0)))
                 continue
@@ -1027,7 +1103,17 @@ def modo_ciclo_24h(
                         estado["decisiones"][decision] = int(estado["decisiones"].get(decision, 0)) + 1
 
                 inyectadas = inyectar_recetas_en_sqlite_d(registros_lote_paq)
+                inyectadas_mongo = 0
+                if col_destino_mongo is not None:
+                    try:
+                        docs_mapa = {str(d["doc_id"]): d for d in paquete}
+                        inyectadas_mongo = inyectar_recetas_en_mongo(
+                            registros_lote_paq, docs_mapa, col_destino_mongo, retirados=retirados_mongo
+                        )
+                    except Exception as exc:
+                        print(f"[aviso] error inyectando recetas en MongoDB: {exc}", flush=True)
                 estado["recetas_53_inyectadas_d"] = int(estado.get("recetas_53_inyectadas_d", 0)) + inyectadas
+                estado["recetas_53_inyectadas_mongo"] = int(estado.get("recetas_53_inyectadas_mongo", 0)) + inyectadas_mongo
 
                 if estado["docs_en_lote_actual"] >= tamano_lote:
                     filas_lote = [json.loads(l) for l in ruta_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -1078,6 +1164,8 @@ def modo_ciclo_24h(
     finally:
         if cli_mongo is not None:
             cli_mongo.close()
+        if cli_promo is not None:
+            cli_promo.close()
 
     guardar_estado("ciclo 24h completado")
     return 0
@@ -1116,6 +1204,7 @@ def main(argv=None) -> int:
     p.add_argument("--tamano-lote", type=int, default=40, help="Documentos por lote en modo ciclo-24h")
     p.add_argument("--docs-por-llamada", type=int, default=8, help="Documentos empaquetados por llamada en modo ciclo-24h")
     p.add_argument("--una-vez-paquete", action="store_true", help="Ejecuta un solo paquete ×N en modo ciclo-24h y termina")
+    p.add_argument("--salir-si-vacio", action="store_true", help="Termina con éxito si no hay documentos pendientes sin receta_53")
     p.add_argument("--usar-canon", action="store_true", help="Inyecta el Canon v5 vivo de Supabase (solo lectura) en el prompt de C1")
     p.add_argument("--pregunta", default="¿Cuándo se aprueba un lote y cuándo se activa el freno automático?", help="Pregunta para --modo preguntar")
     a = p.parse_args(argv)
@@ -1139,6 +1228,7 @@ def main(argv=None) -> int:
             pausa_ms=pausa,
             docs_por_llamada=max(1, a.docs_por_llamada),
             una_vez_paquete=a.una_vez_paquete,
+            salir_si_vacio=a.salir_si_vacio,
         )
     return modo_c1(api_key, a.modelo, proveedor, min(a.n, 35), a.concurrencia, a.pausa_ms, usar_canon=a.usar_canon)
 
