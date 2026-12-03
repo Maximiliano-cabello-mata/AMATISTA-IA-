@@ -288,6 +288,7 @@ def construir_documento_mongo(tema: dict, resultado: dict) -> dict | None:
         "titulo": tema["titulo"],
         "fuente": "gemini-docs-oficiales-53",
         "tipo": "investigacion_web_53",
+        "texto": receta_completa,
         "receta_53": receta_completa,
         "compatibilidad_53": "vigente_5_3",
         "fuentes_grounding": citas[:10],
