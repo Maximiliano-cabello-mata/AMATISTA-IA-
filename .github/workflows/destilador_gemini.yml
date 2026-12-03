@@ -1,10 +1,10 @@
-name: Destilador Gemini 5.3 (API Google)
+name: Destilador Nocturno Gemini 5.3 (API Google)
 
-# Ejecuta el destilador multi-pool de Gemini sobre los documentos públicos pendientes en MongoDB Atlas
-# (conocimiento_3d.documentos -> conocimiento_3d.conocimiento_auditado), sin depender de la VM ni del PC local.
+# Ejecuta el destilador multi-pool de Gemini SOLO DE NOCHE (11:15 p. m. y 02:15 a. m. hora MX)
+# para no competir por cuota con el Investigador Web Diurno y llegar listo al sync local de las 04:00 a. m.
 on:
   schedule:
-    - cron: '17 */4 * * *'
+    - cron: '15 5,8 * * *'
   workflow_dispatch:
     inputs:
       minutos:
