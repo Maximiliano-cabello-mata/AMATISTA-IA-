@@ -22,8 +22,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-MODELO_POR_DEFECTO = "gemini-3.5-flash"
-MODELOS_RESPALDO = ("gemini-3.5-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite")
+MODELO_POR_DEFECTO = "gemini-3.5-flash-lite"
+MODELOS_RESPALDO = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3-flash-preview",
+)
 ENDPOINT_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 TEMAS_INVESTIGACION_53: list[dict[str, str]] = [
@@ -242,7 +246,7 @@ def consultar_gemini_con_busqueda(
             return {"texto": texto, "citas": citas, "queries": queries, "modelo": mod}
         except urllib.error.HTTPError as exc:
             ultimo_error = exc
-            if exc.code in (404, 400):
+            if exc.code in (404, 400, 429):
                 continue
             raise
     if ultimo_error is not None:
