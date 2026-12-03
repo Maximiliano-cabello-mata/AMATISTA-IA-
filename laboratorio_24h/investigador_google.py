@@ -22,7 +22,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-MODELO_POR_DEFECTO = "gemini-2.5-flash"
+MODELO_POR_DEFECTO = "gemini-3.5-flash"
+MODELOS_RESPALDO = ("gemini-3.5-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite")
 ENDPOINT_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 TEMAS_INVESTIGACION_53: list[dict[str, str]] = [
@@ -217,24 +218,36 @@ def consultar_gemini_con_busqueda(
     modelo: str = MODELO_POR_DEFECTO,
     timeout_s: int = 60,
 ) -> dict:
-    """Ejecuta una consulta a Gemini API con Google Search Grounding activado."""
-    url = f"{ENDPOINT_BASE}/{modelo}:generateContent?key={api_key}"
-    payload = {
-        "contents": [{"parts": [{"text": construir_prompt_investigacion(tema)}]}],
-        "tools": [{"google_search": {}}],
-        "generationConfig": {"temperature": 0.2},
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    texto = extraer_texto_respuesta(data)
-    citas = extraer_citas_grounding(data)
-    queries = ((data.get("candidates") or [{}])[0].get("groundingMetadata") or {}).get("webSearchQueries") or []
-    return {"texto": texto, "citas": citas, "queries": queries, "modelo": modelo}
+    """Ejecuta una consulta a Gemini API con Google Search Grounding activado y respaldo de modelo."""
+    candidatos = [modelo] + [m for m in MODELOS_RESPALDO if m != modelo]
+    ultimo_error: Exception | None = None
+    for mod in candidatos:
+        url = f"{ENDPOINT_BASE}/{mod}:generateContent?key={api_key}"
+        payload = {
+            "contents": [{"parts": [{"text": construir_prompt_investigacion(tema)}]}],
+            "tools": [{"google_search": {}}],
+            "generationConfig": {"temperature": 0.2},
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            texto = extraer_texto_respuesta(data)
+            citas = extraer_citas_grounding(data)
+            queries = ((data.get("candidates") or [{}])[0].get("groundingMetadata") or {}).get("webSearchQueries") or []
+            return {"texto": texto, "citas": citas, "queries": queries, "modelo": mod}
+        except urllib.error.HTTPError as exc:
+            ultimo_error = exc
+            if exc.code in (404, 400):
+                continue
+            raise
+    if ultimo_error is not None:
+        raise ultimo_error
+    raise RuntimeError("No se pudo consultar ningún modelo Gemini")
 
 
 def construir_documento_mongo(tema: dict[str, str], resultado: dict) -> dict | None:
