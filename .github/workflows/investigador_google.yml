@@ -42,7 +42,7 @@ jobs:
         run: python -m pip install --upgrade pip && pip install pymongo pytest
 
       - name: Ejecutar pruebas unitarias del investigador
-        run: pytest laboratorio_24h/test_investigador_google.py -q
+        run: python -m pytest laboratorio_24h/test_investigador_google.py -q
 
       - name: Ejecutar Investigador Web Diurno (Google Search Grounding -> MongoDB Atlas)
         env:
