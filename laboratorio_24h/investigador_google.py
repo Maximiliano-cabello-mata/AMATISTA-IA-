@@ -1,22 +1,25 @@
-"""Investigador Web Diurno con Gemini API + Google Search Grounding.
+"""Investigador Web Diurno (Fetch directo de documentación oficial 5.3 + Gemini API).
 
-Diseñado para ejecutarse de DÍA en lotes pequeños y conservadores (sin tocar
-límites de cuota de la API), dejando la destilación masiva para la NOCHE
-(`destilador_gemini.yml`).
+Diseñado para ejecutarse de DÍA en lotes conservadores sin tocar límites de
+cuota del Free Tier de Gemini (sin depender de `google_search` de pago),
+dejando la destilación masiva de Zyte/MongoDB para la NOCHE (`destilador_gemini.yml`).
 
-Reglas anti-alucinación:
-- Usa `tools: [{"google_search": {}}]` sobre `gemini-2.5-flash`.
-- Exige citas reales verificables en `groundingMetadata.groundingChunks` (>= 1 URL).
-- Deduplica por `doc_id` en `conocimiento_3d.conocimiento_auditado` y respeta
-  `conocimiento_3d.conocimiento_retirado`.
-- Se detiene de forma limpia ante un error HTTP 429 sin reintentos agresivos.
+Flujo verificado anti-alucinación:
+1. Descarga directamente las páginas oficiales reales (docs.blender.org/manual/en/5.3,
+   docs.blender.org/api/5.3, developer.blender.org/docs) vía HTTP en Python.
+2. Extrae el texto técnico limpio (HTMLParser) y exige contenido real (>= 200 caracteres).
+3. Envía ese texto real a `gemini-3.5-flash-lite` (con rotación sobre el pool activo)
+   para sintetizar una receta ejecutable en Blender 5.3 citando las URLs reales.
+4. Guarda en `conocimiento_3d.conocimiento_auditado` respetando `conocimiento_retirado`.
 """
 
 from __future__ import annotations
 
 import argparse
+import html.parser
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -27,185 +30,202 @@ MODELOS_RESPALDO = (
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite-preview",
     "gemini-3-flash-preview",
+    "gemma-4-31b-it",
 )
 ENDPOINT_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+USER_AGENT = "AmatistaInvestigador/1.0 (+https://github.com/Maximiliano-cabello-mata/AMATISTA-IA-)"
 
-TEMAS_INVESTIGACION_53: list[dict[str, str]] = [
+TEMAS_INVESTIGACION_53: list[dict] = [
     {
         "slug": "macro_lighting_eevee_cycles_53",
         "titulo": "Calibración física de iluminación macro (AREA/POINT, spread, exposición AgX) en Blender 5.3",
-        "consulta": (
-            "Investiga con fuentes oficiales y técnicas cómo calibrar potencias de luces AREA y POINT "
-            "(ley del inverso del cuadrado, parámetro spread, tamaño de luz y exposición AgX) en escenas "
-            "macro/producto de 5 a 20 cm en Blender 5.x (Cycles y EEVEE). Incluye rangos numéricos reales "
-            "y código bpy válido en Blender 5.3."
+        "urls": [
+            "https://docs.blender.org/manual/en/5.3/render/lights/light_object.html",
+            "https://docs.blender.org/manual/en/5.3/render/color_management/index.html",
+        ],
+        "objetivo": (
+            "Sintetiza cómo calibrar potencias de luces AREA y POINT (ley del inverso del cuadrado, "
+            "parámetro spread, tamaño de luz y exposición AgX) en escenas macro/producto en Blender 5.3 "
+            "con código bpy verificado."
         ),
     },
     {
         "slug": "volumetria_eevee_vs_cycles_53",
         "titulo": "Volumetría Principled Volume en Blender 5.3: EEVEE vs Cycles (humo, niebla, límites de dominio)",
-        "consulta": (
-            "Investiga las diferencias prácticas de ShaderNodeVolumePrincipled entre Blender 5.3 EEVEE "
-            "(volumetric_tile_size, volumetric_samples, volumetric_start, volumetric_end, use_volumetric_shadows) "
-            "y Cycles (volume_step_rate, volume_bounces), y cómo evitar bordes visibles en dominios cúbicos "
-            "usando coordenadas Object. Incluye código bpy válido en Blender 5.3."
+        "urls": [
+            "https://docs.blender.org/manual/en/5.3/render/eevee/render_settings/volumetrics.html",
+            "https://docs.blender.org/manual/en/5.3/render/shader_nodes/shader/volume_principled.html",
+        ],
+        "objetivo": (
+            "Sintetiza parámetros exactos de ShaderNodeVolumePrincipled y ajustes de volumetría en "
+            "EEVEE 5.3 (volumetric_tile_size, volumetric_samples, start/end) vs Cycles, con código bpy 5.3."
         ),
     },
     {
         "slug": "exportacion_video_mp4_ffmpeg_53",
         "titulo": "Exportación de video MP4 H.264 por Python en Blender 5.3 (media_type VIDEO y FFMPEG)",
-        "consulta": (
-            "Investiga el cambio de API en Blender 5.0-5.3 para renderizar animaciones a MP4 H.264 desde "
-            "Python (scene.render.image_settings.media_type = 'VIDEO', file_format = 'FFMPEG', ffmpeg.format, "
-            "codec, constant_rate_factor, ffmpeg_preset). Incluye ejemplo completo en bpy 5.3."
+        "urls": [
+            "https://docs.blender.org/manual/en/5.3/render/output/properties/output.html",
+            "https://docs.blender.org/api/5.3/bpy.types.ImageFormatSettings.html",
+        ],
+        "objetivo": (
+            "Sintetiza las propiedades exactas de Blender 5.3 para renderizar animaciones a MP4 H.264 "
+            "por Python (image_settings.media_type, file_format, ffmpeg.format, codec, CRF) con código bpy 5.3."
         ),
     },
     {
         "slug": "action_slots_channelbag_animacion_53",
         "titulo": "Sistema Action, ActionSlot y channelbag en animación Python de Blender 5.3",
-        "consulta": (
-            "Investiga cómo funciona la API oficial de Action, ActionSlot y channelbag en Blender 5.0-5.3 "
-            "para insertar keyframes, modificar curvas F-Curve e interpolación sin usar el obsoleto action.fcurves. "
-            "Incluye código bpy 5.3 verificado."
-        ),
-    },
-    {
-        "slug": "compositor_gpu_tiempo_real_53",
-        "titulo": "Compositor GPU en tiempo real en Blender 5.3 (Glare, Fog Glow, Denoise, Cryptomatte)",
-        "consulta": (
-            "Investiga los nodos y API Python del Compositor GPU en Blender 5.x/5.3 (use_nodes, Glare Fog Glow, "
-            "Color Balance, Denoise, Cryptomatte) para acabado cinematográfico limpio. Incluye código bpy 5.3."
+        "urls": [
+            "https://docs.blender.org/api/5.3/bpy.types.ActionSlot.html",
+            "https://docs.blender.org/api/5.3/bpy.types.Action.html",
+        ],
+        "objetivo": (
+            "Sintetiza el uso oficial de Action, ActionSlot y channelbag en Blender 5.3 Python API "
+            "para insertar keyframes y manipular curvas sin APIs deprecadas."
         ),
     },
     {
         "slug": "principled_bsdf_v2_materiales_avanzados_53",
-        "titulo": "Principled BSDF v2 en Blender 5.3: sockets exactos para vidrio, telas, metales y piel",
-        "consulta": (
-            "Investiga los nombres exactos de sockets de ShaderNodeBsdfPrincipled en Blender 5.3 "
-            "(Transmission Weight, Coat Weight, Sheen Weight, Subsurface Weight, Specular IOR Level, Thin Film) "
-            "y valores físicamente plausibles para vidrio, metal cepillado, tela y piel en bpy 5.3."
-        ),
-    },
-    {
-        "slug": "geometry_nodes_atributos_smooth_angle_53",
-        "titulo": "Geometry Nodes en Blender 5.3: Smooth by Angle, atributos, instancias y curvas procedurales",
-        "consulta": (
-            "Investiga el uso oficial de Geometry Nodes en Blender 5.3 desde Python (bpy.data.node_groups, "
-            "GeometryNodeSetShadeSmooth, Smooth by Angle sin mesh.use_auto_smooth, instancias y curvas). "
-            "Incluye código bpy 5.3 limpio."
-        ),
-    },
-    {
-        "slug": "agx_color_management_lookdev_53",
-        "titulo": "Gestión de color AgX y OpenColorIO en Blender 5.3 para iluminación cinematográfica",
-        "consulta": (
-            "Investiga cómo configurar AgX, looks (Medium High Contrast, Punchy), exposure y gamma en "
-            "scene.view_settings de Blender 5.3 para evitar luces quemadas y lograr alto rango dinámico "
-            "en escenas noir y de producto. Incluye código bpy 5.3."
-        ),
-    },
-    {
-        "slug": "mantaflow_openvdb_humo_realista_53",
-        "titulo": "Simulación de humo y caché OpenVDB en Blender 5.3 (Mantaflow + importación VDB)",
-        "consulta": (
-            "Investiga las mejores prácticas para simular o importar humo en formato OpenVDB en Blender 5.3 "
-            "(densidad, vorticity, dissolve, temperatura, Principled Volume y shader de atributos density/flame). "
-            "Incluye código bpy 5.3."
-        ),
-    },
-    {
-        "slug": "bmesh_hardsurface_bevel_weighted_normals_53",
-        "titulo": "Modelado hard-surface limpio con BMesh, Bevel ANGLE y Weighted Normal en Blender 5.3",
-        "consulta": (
-            "Investiga las mejores prácticas de modelado hard-surface procedural con bmesh en Blender 5.3 "
-            "(bevel con limit_method='ANGLE', Weighted Normal, recalc_face_normals, sin bpy.ops innecesarios). "
-            "Incluye código bpy 5.3."
+        "titulo": "Principled BSDF v2 en Blender 5.3: sockets exactos para vidrio, telas, metales y papel",
+        "urls": [
+            "https://docs.blender.org/manual/en/5.3/render/shader_nodes/shader/principled.html",
+            "https://docs.blender.org/manual/en/5.3/render/shader_nodes/shader/translucent.html",
+        ],
+        "objetivo": (
+            "Sintetiza los sockets exactos de Principled BSDF v2 en Blender 5.3 (Transmission Weight, "
+            "Coat Weight, Sheen Weight, Specular IOR Level, Emission Color/Strength) con recetas PBR y código bpy."
         ),
     },
     {
         "slug": "eevee_raytracing_sombras_reflejos_53",
-        "titulo": "EEVEE Next / BLENDER_EEVEE en Blender 5.3: Raytracing, sombras suaves y reflejos",
-        "consulta": (
-            "Investiga las propiedades Python exactas de scene.eevee en Blender 5.3 (use_raytracing, "
-            "taa_render_samples, shadow_resolution_scale, gi_diffuse_bounces) y qué propiedades heredadas "
-            "de 3.x/4.1 ya no existen. Incluye código bpy 5.3."
+        "titulo": "EEVEE en Blender 5.3: Raytracing, sombras suaves y propiedades scene.eevee",
+        "urls": [
+            "https://docs.blender.org/manual/en/5.3/render/eevee/render_settings/raytracing.html",
+            "https://docs.blender.org/api/5.3/bpy.types.SceneEEVEE.html",
+        ],
+        "objetivo": (
+            "Sintetiza las propiedades Python exactas de scene.eevee en Blender 5.3 (use_raytracing, "
+            "taa_render_samples, sombras) y qué propiedades legadas ya no existen."
         ),
     },
     {
-        "slug": "grease_pencil_v3_api_53",
-        "titulo": "Grease Pencil v3 en Blender 5.3: capas, trazos y materiales por Python",
-        "consulta": (
-            "Investiga la nueva API Python de Grease Pencil v3 en Blender 4.3-5.3 (bpy.data.grease_pencils_v3 "
-            "o GreasePencil, layers, frames, drawings, strokes) y cómo migrar scripts antiguos. Incluye código bpy 5.3."
+        "slug": "cycles_optimizacion_denoising_53",
+        "titulo": "Optimización de Cycles en Blender 5.3 (Adaptive Sampling, OIDN, Light Tree)",
+        "urls": [
+            "https://docs.blender.org/manual/en/5.3/render/cycles/render_settings/sampling.html",
+            "https://docs.blender.org/manual/en/5.3/render/cycles/render_settings/light_paths.html",
+        ],
+        "objetivo": (
+            "Sintetiza cómo configurar Cycles en Blender 5.3 desde Python para máxima calidad/velocidad "
+            "(adaptive sampling, OpenImageDenoise, bounces, volumetría)."
         ),
     },
     {
-        "slug": "gltf_usd_exportacion_pbr_53",
-        "titulo": "Exportación glTF 2.0 y OpenUSD con materiales PBR en Blender 5.3",
-        "consulta": (
-            "Investiga las opciones oficiales de bpy.ops.export_scene.gltf y bpy.ops.wm.usd_export en Blender 5.3 "
-            "para preservar materiales Principled BSDF (sheen, clearcoat, transmission), animaciones y cámaras."
+        "slug": "camara_dof_cinematografica_53",
+        "titulo": "Cámara cinematográfica y Depth of Field óptico en Blender 5.3",
+        "urls": [
+            "https://docs.blender.org/manual/en/5.3/render/cameras.html",
+            "https://docs.blender.org/api/5.3/bpy.types.CameraDOFSettings.html",
+        ],
+        "objetivo": (
+            "Sintetiza cómo configurar lentes, dof.use_dof, focus_object, aperture_fstop y constraints "
+            "TRACK_TO para encuadres cinematográficos limpios en Blender 5.3."
         ),
     },
     {
-        "slug": "cycles_optimizacion_denoising_light_tree_53",
-        "titulo": "Optimización de render Cycles en Blender 5.3 (Adaptive Sampling, OIDN, Light Tree)",
-        "consulta": (
-            "Investiga cómo configurar Cycles en Blender 5.3 desde Python para equilibrar velocidad y calidad "
-            "(use_adaptive_sampling, adaptive_threshold, use_denoising, denoiser='OPENIMAGEDENOISE', "
-            "use_light_tree, max_bounces). Incluye código bpy 5.3."
+        "slug": "geometry_nodes_atributos_smooth_53",
+        "titulo": "Geometry Nodes en Blender 5.3: Smooth by Angle, atributos e instancias",
+        "urls": [
+            "https://docs.blender.org/manual/en/5.3/modeling/geometry_nodes/index.html",
+            "https://docs.blender.org/manual/en/5.3/modeling/geometry_nodes/mesh/write/set_shade_smooth.html",
+        ],
+        "objetivo": (
+            "Sintetiza cómo configurar Geometry Nodes y sombreado suave en Blender 5.3 por Python "
+            "sin usar el eliminado mesh.use_auto_smooth."
         ),
     },
     {
-        "slug": "rigging_constraints_camara_cinematografica_53",
-        "titulo": "Rigs de cámara cinematográfica en Blender 5.3 (TRACK_TO, Follow Path, Depth of Field)",
-        "consulta": (
-            "Investiga cómo construir rigs de cámara cinematográfica en Blender 5.3 con bpy: lentes 50-85 mm, "
-            "dof.use_dof, dof.focus_object, dof.aperture_fstop, TRACK_TO y FOLLOW_PATH suaves con curvas Bezier."
-        ),
-    },
-    {
-        "slug": "uv_unwrapping_baking_pbr_53",
-        "titulo": "UV Unwrapping y Baking de mapas PBR (Normal, Roughness, AO) en Blender 5.3",
-        "consulta": (
-            "Investiga el flujo automatizado en Python para UV unwrap/pack y baking de mapas PBR "
-            "(Normal, Roughness, Ambient Occlusion, Combined) en Cycles de Blender 5.3."
+        "slug": "compositor_gpu_tiempo_real_53",
+        "titulo": "Compositor GPU en Blender 5.3: Glare, Denoise y postprocesado limpio",
+        "urls": [
+            "https://docs.blender.org/manual/en/5.3/compositing/introduction.html",
+            "https://docs.blender.org/manual/en/5.3/compositing/types/filter/glare.html",
+        ],
+        "objetivo": (
+            "Sintetiza cómo activar el compositor GPU y nodos Glare (Fog Glow) en Blender 5.3 por Python "
+            "como reemplazo moderno del antiguo eevee.use_bloom."
         ),
     },
 ]
 
 
-def construir_prompt_investigacion(tema: dict[str, str]) -> str:
+class _ExtractorTextoHTML(html.parser.HTMLParser):
+    """Extrae texto limpio ignorando scripts, estilos y navegación."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._ignorar = 0
+        self._partes: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in ("script", "style", "nav", "footer", "header", "noscript"):
+            self._ignorar += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style", "nav", "footer", "header", "noscript") and self._ignorar > 0:
+            self._ignorar -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._ignorar == 0:
+            t = data.strip()
+            if t:
+                self._partes.append(t)
+
+    def texto(self) -> str:
+        bruto = " ".join(self._partes)
+        return re.sub(r"\s+", " ", bruto).strip()
+
+
+def descargar_fuentes_tema(urls: list[str], max_chars_por_url: int = 5500, timeout_s: int = 20) -> list[dict[str, str]]:
+    """Descarga y extrae texto real de cada URL oficial (HTTP 200)."""
+    descargadas: list[dict[str, str]] = []
+    for url in urls:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                if resp.status != 200:
+                    continue
+                raw = resp.read().decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        parser = _ExtractorTextoHTML()
+        parser.feed(raw)
+        txt = parser.texto()
+        if len(txt) >= 200:
+            m_tit = re.search(r"<title[^>]*>(.*?)</title>", raw, re.I | re.S)
+            titulo = re.sub(r"\s+", " ", m_tit.group(1)).strip() if m_tit else url
+            descargadas.append({"url": url, "titulo": titulo, "texto": txt[:max_chars_por_url]})
+    return descargadas
+
+
+def construir_prompt_investigacion(tema: dict, fuentes_descargadas: list[dict[str, str]]) -> str:
+    bloques = "\n\n".join(
+        f"--- FUENTE REAL: {f['titulo']} ({f['url']}) ---\n{f['texto']}"
+        for f in fuentes_descargadas
+    )
     return (
         "Eres un ingeniero técnico senior de Blender 5.3 y gráficos 3D.\n"
-        "Usa Google Search para verificar información ACTUAL y REAL antes de responder.\n"
+        "A continuación tienes extractos REALES recién descargados de la documentación oficial de Blender 5.3.\n"
+        "Usa ÚNICAMENTE hechos, propiedades y APIs respaldados por estos extractos.\n\n"
         f"Tema: {tema['titulo']}\n"
-        f"Objetivo: {tema['consulta']}\n\n"
-        "Entrega una receta técnica densa, limpia y ejecutable en español con esta estructura exacta:\n"
-        "1. Principio técnico y parámetros verificados (con números reales).\n"
+        f"Objetivo: {tema['objetivo']}\n\n"
+        f"{bloques}\n\n"
+        "Entrega una receta técnica densa, limpia y ejecutable en español con esta estructura:\n"
+        "1. Principio técnico y parámetros verificados.\n"
         "2. Trampas o APIs obsoletas a evitar en Blender 5.3.\n"
         "3. Fragmento mínimo ejecutable en Python (`bpy`) compatible con Blender 5.3.\n"
-        "No inventes propiedades ni sockets que no hayas verificado."
     )
-
-
-def extraer_citas_grounding(respuesta_api: dict) -> list[dict[str, str]]:
-    """Extrae URLs y títulos reales desde groundingMetadata.groundingChunks."""
-    cands = respuesta_api.get("candidates") or []
-    if not cands:
-        return []
-    gm = cands[0].get("groundingMetadata") or {}
-    chunks = gm.get("groundingChunks") or []
-    citas: list[dict[str, str]] = []
-    vistas: set[str] = set()
-    for ch in chunks:
-        web = ch.get("web") or {}
-        uri = str(web.get("uri") or "").strip()
-        titulo = str(web.get("title") or "").strip()
-        if uri and uri not in vistas:
-            vistas.add(uri)
-            citas.append({"titulo": titulo or uri, "url": uri})
-    return citas
 
 
 def extraer_texto_respuesta(respuesta_api: dict) -> str:
@@ -216,20 +236,21 @@ def extraer_texto_respuesta(respuesta_api: dict) -> str:
     return "\n".join(str(p.get("text") or "") for p in partes if p.get("text")).strip()
 
 
-def consultar_gemini_con_busqueda(
-    tema: dict[str, str],
+def consultar_gemini_con_fuentes(
+    tema: dict,
+    fuentes_descargadas: list[dict[str, str]],
     api_key: str,
     modelo: str = MODELO_POR_DEFECTO,
     timeout_s: int = 60,
 ) -> dict:
-    """Ejecuta una consulta a Gemini API con Google Search Grounding activado y respaldo de modelo."""
+    """Sintetiza el texto oficial descargado usando el pool gratuito activo de Gemini."""
     candidatos = [modelo] + [m for m in MODELOS_RESPALDO if m != modelo]
+    prompt = construir_prompt_investigacion(tema, fuentes_descargadas)
     ultimo_error: Exception | None = None
     for mod in candidatos:
         url = f"{ENDPOINT_BASE}/{mod}:generateContent?key={api_key}"
         payload = {
-            "contents": [{"parts": [{"text": construir_prompt_investigacion(tema)}]}],
-            "tools": [{"google_search": {}}],
+            "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.2},
         }
         req = urllib.request.Request(
@@ -241,9 +262,8 @@ def consultar_gemini_con_busqueda(
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             texto = extraer_texto_respuesta(data)
-            citas = extraer_citas_grounding(data)
-            queries = ((data.get("candidates") or [{}])[0].get("groundingMetadata") or {}).get("webSearchQueries") or []
-            return {"texto": texto, "citas": citas, "queries": queries, "modelo": mod}
+            citas = [{"titulo": f["titulo"], "url": f["url"]} for f in fuentes_descargadas]
+            return {"texto": texto, "citas": citas, "modelo": mod}
         except urllib.error.HTTPError as exc:
             ultimo_error = exc
             if exc.code in (404, 400, 429):
@@ -254,26 +274,23 @@ def consultar_gemini_con_busqueda(
     raise RuntimeError("No se pudo consultar ningún modelo Gemini")
 
 
-def construir_documento_mongo(tema: dict[str, str], resultado: dict) -> dict | None:
-    """Construye el documento listo para `conocimiento_auditado`, o None si no pasa
-    la puerta anti-alucinación (mínimo 1 cita web real y >= 60 palabras).
-    """
+def construir_documento_mongo(tema: dict, resultado: dict) -> dict | None:
+    """Construye el documento listo para `conocimiento_auditado`, exigiendo >= 1 cita real y >= 60 palabras."""
     texto = str(resultado.get("texto") or "").strip()
     citas = resultado.get("citas") or []
     if not citas or len(texto.split()) < 60:
         return None
     lineas_citas = "\n".join(f"- [{c['titulo']}]({c['url']})" for c in citas[:8])
-    receta_completa = f"{texto}\n\n### Fuentes web verificadas (Google Search Grounding)\n{lineas_citas}"
+    receta_completa = f"{texto}\n\n### Fuentes oficiales verificadas\n{lineas_citas}"
     ahora = time.strftime("%Y-%m-%d %H:%M:%S")
     return {
         "doc_id": f"google_search_53::{tema['slug']}",
         "titulo": tema["titulo"],
-        "fuente": "gemini-google-search",
+        "fuente": "gemini-docs-oficiales-53",
         "tipo": "investigacion_web_53",
         "receta_53": receta_completa,
         "compatibilidad_53": "vigente_5_3",
         "fuentes_grounding": citas[:10],
-        "consultas_busqueda": resultado.get("queries") or [],
         "modelo_destilacion": resultado.get("modelo") or MODELO_POR_DEFECTO,
         "origen_destilacion": "github_actions_investigador_diurno",
         "actualizado_en": ahora,
@@ -287,9 +304,10 @@ def ejecutar_ciclo_diurno(
     forzar: bool = False,
     simulacro: bool = False,
     carpeta_salida: Path | None = None,
-    llamador=consultar_gemini_con_busqueda,
+    descargador=descargar_fuentes_tema,
+    llamador=consultar_gemini_con_fuentes,
 ) -> dict:
-    """Ejecuta un lote conservador de investigación web diurna y guarda en MongoDB."""
+    """Ejecuta un lote conservador de extracción oficial + síntesis Gemini y guarda en MongoDB."""
     api_key = os.environ.get("GOOGLE_API_KEY", "").strip()
     if not api_key and not simulacro:
         raise RuntimeError("Falta GOOGLE_API_KEY en el entorno")
@@ -331,8 +349,15 @@ def ejecutar_ciclo_diurno(
         if simulacro:
             resumen["detalles"].append({"slug": tema["slug"], "estado": "simulacro"})
             continue
+
+        fuentes = descargador(tema["urls"])
+        if not fuentes:
+            resumen["rechazados_sin_citas"] += 1
+            resumen["detalles"].append({"slug": tema["slug"], "estado": "sin_fuentes_descargadas"})
+            continue
+
         try:
-            res = llamador(tema, api_key, modelo=modelo)
+            res = llamador(tema, fuentes, api_key, modelo=modelo)
         except urllib.error.HTTPError as exc:
             if exc.code == 429:
                 resumen["errores_429"] += 1
@@ -355,6 +380,7 @@ def ejecutar_ciclo_diurno(
             resumen["detalles"].append({
                 "slug": tema["slug"],
                 "estado": "guardado",
+                "modelo": res.get("modelo"),
                 "citas": len(doc["fuentes_grounding"]),
                 "urls": [c["url"] for c in doc["fuentes_grounding"][:3]],
             })
