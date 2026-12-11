@@ -179,3 +179,121 @@ def test_inyeccion_mongo_respeta_retirados_y_upsert():
     assert filtro == {"doc_id": "d_ok"} and upsert is True
     assert upd["$set"]["receta_53"] == receta_ok
     assert upd["$setOnInsert"]["auditoria"]["puerta"] == "amatista-ia/laboratorio_24h"
+
+
+def test_filtro_calidad_53_y_prioridad_oleadas():
+    """Verifica el filtrado determinista contra micro-stubs, índices, notas viejas y ruido web."""
+    # Rechazos esperados
+    assert B.es_candidato_calidad_53(
+        {"doc_id": "apisym53::bpy.types.Region.tag_redraw", "fuente": "blender-api-python", "titulo": "tag_redraw", "texto": "tag_redraw()"}
+    ) == (False, "apisym_stub_corto")
+    assert B.es_candidato_calidad_53(
+        {"doc_id": "apisym53::aud.CODEC_MP3", "fuente": "blender-api-python", "titulo": "aud", "texto": "x" * 600}
+    ) == (False, "apisym_modulo_no_3d")
+    assert B.es_candidato_calidad_53(
+        {"doc_id": "id_icon", "fuente": "blender-api-python", "titulo": "Icon Items - Blender Python API", "texto": "NONE : NONE " * 200}
+    ) == (False, "api_indice_o_modulo_no_3d")
+    assert B.es_candidato_calidad_53(
+        {"doc_id": "id_old", "fuente": "blender-notas-version", "titulo": "EEVEE", "url": "https://developer.blender.org/docs/release_notes/2.91/eevee/", "texto": "EEVEE legacy " * 100}
+    ) == (False, "notas_version_obsoleta_lt45")
+    assert B.es_candidato_calidad_53(
+        {"doc_id": "id_chrome", "fuente": "stackoverflow-web3d", "titulo": "WebGPU Chrome", "texto": "Dump chrome://gpu ANGLE flags " * 80}
+    ) == (False, "ruido_navegador_o_framework_ajeno")
+    assert B.es_candidato_calidad_53(
+        {"doc_id": "id_react", "fuente": "stackoverflow-web3d", "titulo": "CSS display none", "texto": "Just a React layout bug in browser " * 50}
+    ) == (False, "web3d_no_alineado_3d")
+    assert B.es_candidato_calidad_53(
+        {"doc_id": "id_arxiv", "fuente": "arxiv-cs-gr", "titulo": "HiGS", "texto": "Abstract truncado de 300 chars."}
+    ) == (False, "arxiv_truncado_lt500")
+
+    # Aceptados esperados + oleadas
+    doc_p1_notas = {"doc_id": "rn53", "fuente": "blender-notas-version", "titulo": "Blender 5.3 Release Notes", "url": "https://developer.blender.org/docs/release_notes/5.3/", "texto": "Cambios API 5.3 " * 80}
+    doc_p1_api = {"doc_id": "obj_id", "fuente": "blender-api-python", "titulo": "Object(ID) - Blender Python API", "texto": "bpy.data.objects.new " * 200}
+    doc_p2_manual = {"doc_id": "man_gltf", "fuente": "blender-manual", "titulo": "glTF 2.0", "texto": "Exportación PBR glTF " * 80}
+    doc_p3_web3d = {"doc_id": "gltf_w", "fuente": "stackoverflow-web3d", "titulo": "glTF buffer from Blender", "texto": "Loading gltf exported from Blender with PBR normal map " * 30}
+
+    for d in (doc_p1_notas, doc_p1_api, doc_p2_manual, doc_p3_web3d):
+        assert B.es_candidato_calidad_53(d)[0] is True
+
+    assert B.prioridad_oleada_53(doc_p1_notas) == 0
+    assert B.prioridad_oleada_53(doc_p1_api) == 0
+    assert B.prioridad_oleada_53(doc_p2_manual) == 1
+    assert B.prioridad_oleada_53(doc_p3_web3d) == 2
+
+
+def test_filtro_vigencia_temporal_2022_y_exentos():
+    """Verifica corte >= 2022 en foros/arXiv, bloqueo BGE/pre-5.x y exención de matemática 3D."""
+    # Foro Blender de 2018 (BGE y Question ID < 250_000) -> rechazado
+    assert B.es_candidato_calidad_53(
+        {
+            "doc_id": "vmse::blender::106972",
+            "fuente": "blender-stackexchange",
+            "titulo": "What will happen with Blender 2.8 game engine?",
+            "url": "https://blender.stackexchange.com/questions/106972/what-will-happen-with-blender-2-8-game-engine",
+            "texto": "Blender has purged the entire game engine from 2.8 " * 20,
+        }
+    ) == (False, "foro_anterior_a_2022")
+
+    # Foro Blender 2013 (ID 2558 < 250_000) -> rechazado por año
+    assert B.es_candidato_calidad_53(
+        {
+            "doc_id": "vmse::blender::2558",
+            "fuente": "blender-stackexchange",
+            "titulo": "Glass darkness in Cycles",
+            "url": "https://blender.stackexchange.com/questions/2558/glass",
+            "texto": "Cycles shader glass transparency " * 20,
+        }
+    ) == (False, "foro_anterior_a_2022")
+
+    # Foro Blender 2024+ (ID >= 250_000) -> aceptado
+    assert B.es_candidato_calidad_53(
+        {
+            "doc_id": "vmse::blender::349905",
+            "fuente": "blender-stackexchange",
+            "titulo": "Geometry Nodes chain 5.3",
+            "url": "https://blender.stackexchange.com/questions/349905/chain",
+            "texto": "Geometry Nodes curve resample instance on points " * 20,
+        }
+    ) == (True, "ok")
+
+    # Matemática 3D atemporal (computergraphics-stackexchange ID 5152) -> EXENTA y aceptada
+    assert B.es_candidato_calidad_53(
+        {
+            "doc_id": "vmse::computergraphics::5152",
+            "fuente": "computergraphics-stackexchange",
+            "titulo": "Progressive Path Tracing with Explicit Light Sampling",
+            "url": "https://computergraphics.stackexchange.com/questions/5152/progressive-path-tracing",
+            "texto": "Monte Carlo BRDF Multiple Importance Sampling " * 20,
+        }
+    ) == (True, "ok")
+
+    # Manual antiguo pre-5.x -> rechazado
+    assert B.es_candidato_calidad_53(
+        {
+            "doc_id": "man_old",
+            "fuente": "blender-manual",
+            "titulo": "Cycles",
+            "url": "https://docs.blender.org/manual/en/3.6/render/cycles/",
+            "texto": "Cycles legacy settings " * 20,
+        }
+    ) == (False, "doc_oficial_pre_5x")
+
+    # arXiv 2019 -> rechazado; arXiv 2026 -> aceptado
+    assert B.es_candidato_calidad_53(
+        {
+            "doc_id": "arx_old",
+            "fuente": "arxiv-cs-gr",
+            "titulo": "Old paper",
+            "url": "https://arxiv.org/abs/1905.01234",
+            "texto": "Rendering algorithm paper body " * 40,
+        }
+    ) == (False, "arxiv_anterior_a_2022")
+    assert B.es_candidato_calidad_53(
+        {
+            "doc_id": "arx_new",
+            "fuente": "arxiv-cs-gr",
+            "titulo": "New paper 2026",
+            "url": "https://arxiv.org/abs/2612.06237",
+            "texto": "Path tracing algorithm paper body " * 40,
+        }
+    ) == (True, "ok")

@@ -18,6 +18,7 @@ import concurrent.futures
 import html
 import json
 import os
+import re
 import statistics
 import sys
 import time
@@ -490,6 +491,7 @@ FUENTES_PUBLICAS_PESADAS = (
     "blender-compositor-45",
     "blender-notas-version",
     "blender-api-python",
+    "openvdb-docs",
     "blender-stackexchange",
     "blender-stackexchange-clasicos",
     "computergraphics-stackexchange",
@@ -501,6 +503,200 @@ FUENTES_PUBLICAS_PESADAS = (
     "blender-extensions-ast-gpl",
     "github-blender-ast-open",
 )
+
+TITULOS_API_EXCLUIDOS = frozenset(
+    {
+        "bpy_struct - Blender Python API",
+        "Icon Items - Blender Python API",
+        "Audio System (aud) - Blender Python API",
+        "Sequencer Operators - Blender Python API",
+        "Clip Operators - Blender Python API",
+    }
+)
+PREFIJOS_APISYM_EXCLUIDOS = (
+    "apisym53::aud.",
+    "apisym53::bpy.types.TextStrip.",
+)
+TOKENS_WEB3D_UTILES = (
+    "blender",
+    "gltf",
+    "glb",
+    "fbx",
+    "obj",
+    "shader",
+    "glsl",
+    "raytrac",
+    "path trac",
+    "sdf",
+    "signed distance",
+    "normal map",
+    "pbr",
+    "uv ",
+    "bmesh",
+    "subdivision",
+)
+TOKENS_RUIDO_NAVEGADOR = (
+    "chrome://gpu",
+    "deck.gl",
+    "@react-three/fiber",
+    "@react-three/drei",
+    "javafx",
+    "libgdx",
+    "xna 4.0",
+)
+
+# Política oficial de vigencia temporal (declarada 2026-12-07)
+ANIO_MINIMO_FOROS = 2022
+FUENTES_ATEMPORALES_EXENTAS = frozenset(
+    {
+        "computergraphics-stackexchange",
+        "computergraphics-stackexchange-clasicos",
+        "openvdb-docs",
+    }
+)
+# Umbrales monotónicos de Question ID ≈ enero 2022 por sitio StackExchange/StackOverflow
+MIN_QUESTION_ID_2022 = {
+    "blender.stackexchange.com": 250_000,
+    "stackoverflow.com": 70_000_000,
+    "gamedev.stackexchange.com": 198_000,
+}
+TOKENS_BLENDER_MUERTO = (
+    "blender game engine",
+    "upbge",
+    "blender internal",
+)
+
+
+def cumple_vigencia_temporal_53(doc: dict) -> tuple[bool, str]:
+    """Aplica el corte oficial >= 2022 para foros/papers y >= 4.5 / 5.x para docs de Blender."""
+    fuente = str(doc.get("fuente") or "")
+    url = str(doc.get("url") or "")
+    titulo = str(doc.get("titulo") or "")
+    texto = str(doc.get("texto") or "")
+    url_low = url.lower()
+    txt_low = f"{titulo}\n{texto}".lower()
+
+    if fuente in FUENTES_ATEMPORALES_EXENTAS:
+        return True, "exento_atemporal"
+
+    # 1. Año explícito si viene en metadatos del documento
+    for clave_anio in ("anio", "year", "fecha_publicacion", "creation_date", "fecha"):
+        val = doc.get(clave_anio)
+        if val:
+            m_y = re.search(r"\b(19\d{2}|20\d{2})\b", str(val))
+            if m_y and int(m_y.group(1)) < ANIO_MINIMO_FOROS:
+                return False, f"anterior_a_{ANIO_MINIMO_FOROS}"
+
+    # 2. Documentación oficial de Blender: notas >= 4.5, manual/API >= 5.0
+    if fuente == "blender-notas-version":
+        m = re.search(r"/release_notes/(\d+)\.(\d+)/", url_low)
+        if m and (int(m.group(1)), int(m.group(2))) < (4, 5):
+            return False, "notas_version_obsoleta_lt45"
+        if len(texto.strip()) < 350 and "3.6" in titulo:
+            return False, "notas_version_landing_36"
+        return True, "ok_oficial"
+
+    if fuente in ("blender-manual", "blender-api-python"):
+        m = re.search(r"/(?:manual/en|api)/(\d+)\.(\d+)/", url_low)
+        if m and int(m.group(1)) < 5:
+            return False, "doc_oficial_pre_5x"
+        return True, "ok_oficial"
+
+    # 3. Papers arXiv: /abs/YYMM.xxxxx >= 2022
+    if fuente == "arxiv-cs-gr":
+        m = re.search(r"/abs/(\d{2})\d{2}\.", url_low)
+        if m and (2000 + int(m.group(1))) < ANIO_MINIMO_FOROS:
+            return False, f"arxiv_anterior_a_{ANIO_MINIMO_FOROS}"
+        return True, "ok_arxiv"
+
+    # 4. Foros dependientes de versión/ecosistema: Question ID >= 2022 y cero BGE/BI
+    if any(tok in txt_low for tok in TOKENS_BLENDER_MUERTO):
+        return False, "ecosistema_blender_retirado"
+
+    for host, min_qid in MIN_QUESTION_ID_2022.items():
+        if host in url_low:
+            m_q = re.search(r"/(?:questions|q)/(\d+)", url_low)
+            if m_q and int(m_q.group(1)) < min_qid:
+                return False, f"foro_anterior_a_{ANIO_MINIMO_FOROS}"
+            break
+
+    return True, "ok_vigente"
+
+
+def es_candidato_calidad_53(doc: dict) -> tuple[bool, str]:
+    """Filtro determinista previo a Gemini basado en la auditoría de los 27,120 docs no auditados."""
+    did = str(doc.get("doc_id") or "")
+    fuente = str(doc.get("fuente") or "")
+    titulo = str(doc.get("titulo") or "")
+    texto = str(doc.get("texto") or "").strip()
+    if not did or not texto or fuente not in FUENTES_PUBLICAS_PESADAS:
+        return False, "fuente_o_texto_invalido"
+
+    txt_low = texto.lower()
+    tit_low = titulo.lower()
+
+    # 1. Podar micro-stubs apisym53::* (<500 chars), dunders, boilerplate RNA y módulos no-3D
+    if did.startswith("apisym53::"):
+        if len(texto) < 500:
+            return False, "apisym_stub_corto"
+        if any(did.startswith(p) for p in PREFIJOS_APISYM_EXCLUIDOS):
+            return False, "apisym_modulo_no_3d"
+        if ".__" in did or "bl_rna_get_subclass" in did:
+            return False, "apisym_dunder_o_rna"
+
+    # 2. Excluir páginas-índice planas y módulos de audio/VSE/tracking en blender-api-python
+    if fuente == "blender-api-python" and titulo in TITULOS_API_EXCLUIDOS:
+        return False, "api_indice_o_modulo_no_3d"
+
+    # 3. Vigencia temporal (>= 2022 para foros/arXiv, >= 4.5 notas, 5.x manual/API; exentos atemporales)
+    ok_tiempo, motivo_tiempo = cumple_vigencia_temporal_53(doc)
+    if not ok_tiempo:
+        return False, motivo_tiempo
+
+    # 4. Excluir logs de navegador / frameworks ajenos en foros y Web3D
+    if any(tok in txt_low or tok in tit_low for tok in TOKENS_RUIDO_NAVEGADOR):
+        return False, "ruido_navegador_o_framework_ajeno"
+
+    if fuente == "stackoverflow-web3d":
+        if not any(tok in txt_low or tok in tit_low for tok in TOKENS_WEB3D_UTILES):
+            return False, "web3d_no_alineado_3d"
+
+    # 5. Excluir papers arxiv-cs-gr truncados o sin sustancia
+    if fuente == "arxiv-cs-gr" and len(texto) < 500:
+        return False, "arxiv_truncado_lt500"
+
+    # 6. Excluir foros *-clasicos claramente rotos (Blender 2.7x / capturas ausentes)
+    if fuente in ("blender-stackexchange-clasicos", "computergraphics-stackexchange-clasicos"):
+        if "blender 2.7" in txt_low or "blender 2,7" in tit_low:
+            return False, "foro_clasico_obsoleto_27x"
+        if any(m in txt_low for m in ("in this image:", "this gif", "in this video")):
+            return False, "foro_depende_imagen_ausente"
+
+    return True, "ok"
+
+
+def prioridad_oleada_53(doc: dict) -> int:
+    """Devuelve 0 (Oleada P1), 1 (Oleada P2) o 2 (Oleada P3) para priorizar el mayor ROI técnico."""
+    fuente = str(doc.get("fuente") or "")
+    did = str(doc.get("doc_id") or "")
+    largo = len(str(doc.get("texto") or ""))
+
+    if fuente in ("blender-notas-version", "openvdb-docs"):
+        return 0
+    if fuente in ("blender-stackexchange", "computergraphics-stackexchange") and did.startswith("vmse::"):
+        return 0
+    if fuente == "blender-api-python" and largo >= 2500:
+        return 0
+    if fuente in (
+        "blender-manual",
+        "blender-compositor-45",
+        "blender-extensions-ast-gpl",
+        "github-blender-ast-open",
+        "stackoverflow-blender",
+        "gamedev-stackexchange",
+    ):
+        return 1
+    return 2
 MODELOS_CASCADA = (
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite-preview",
@@ -768,13 +964,12 @@ def inyectar_recetas_en_mongo(
 
 
 def ordenar_documentos_pesados(docs: list[dict], ya_vistos: set[str]) -> list[dict]:
-    """Filtra fuentes públicas verificadas no procesadas y prioriza la documentación más densa/pesada."""
+    """Filtra fuentes públicas verificadas con calidad 5.3 y prioriza la documentación más densa/pesada."""
     elegibles = [
         d for d in docs
         if d.get("doc_id")
         and d["doc_id"] not in ya_vistos
-        and d.get("fuente") in FUENTES_PUBLICAS_PESADAS
-        and (d.get("texto") or "").strip()
+        and es_candidato_calidad_53(d)[0]
     ]
     # Round-robin entre fuentes (cada una de más a menos pesada): así los foros, más ruidosos, se
     # auditan desde el principio y no esperan a que se acabe el manual.
@@ -915,25 +1110,41 @@ def modo_ciclo_24h(
             try:
                 with contextlib.closing(sqlite3.connect(str(ruta_sq), timeout=25.0)) as con_sq:
                     con_sq.row_factory = sqlite3.Row
+                    placeholders = ",".join("?" for _ in FUENTES_PUBLICAS_PESADAS)
                     filas = con_sq.execute(
-                        """
-                        SELECT d.doc_id, d.fuente, d.titulo, d.url, d.licencia, d.lote_origen
+                        f"""
+                        SELECT
+                            d.doc_id, d.fuente, d.titulo, d.url, d.licencia, d.lote_origen,
+                            COALESCE(SUM(LENGTH(f.texto)), 0) AS total_chars
                         FROM documentos d
-                        WHERE d.fuente IN (
-                            'blender-stackexchange', 'stackoverflow-blender', 'stackoverflow-web3d',
-                            'computergraphics-stackexchange', 'gamedev-stackexchange',
-                            'blender-notas-version', 'blender-api-python', 'blender-manual',
-                            'blender-stackexchange-clasicos', 'computergraphics-stackexchange-clasicos'
-                        )
+                        JOIN fragmentos f
+                            ON f.doc_id = d.doc_id
+                           AND f.seccion != 'Receta Destilada Blender 5.3'
+                        WHERE d.fuente IN ({placeholders})
+                          AND NOT EXISTS (
+                              SELECT 1 FROM fragmentos fr
+                              WHERE fr.doc_id = d.doc_id
+                                AND fr.seccion = 'Receta Destilada Blender 5.3'
+                          )
+                        GROUP BY d.doc_id
+                        HAVING NOT (d.doc_id LIKE 'apisym53::%' AND total_chars < 500)
+                           AND total_chars >= 200
                         ORDER BY
-                            CASE WHEN d.lote_origen LIKE 'vm_oracle_24h:%' THEN 0 ELSE 1 END ASC,
-                            d.rowid DESC
-                        LIMIT 600
-                        """
+                            CASE
+                                WHEN d.fuente IN ('blender-notas-version', 'openvdb-docs') THEN 0
+                                WHEN d.fuente IN ('blender-stackexchange', 'computergraphics-stackexchange') AND d.doc_id LIKE 'vmse::%' THEN 0
+                                WHEN d.fuente = 'blender-api-python' AND total_chars >= 2500 THEN 0
+                                WHEN d.fuente IN ('blender-manual', 'blender-compositor-45', 'blender-extensions-ast-gpl', 'github-blender-ast-open', 'stackoverflow-blender', 'gamedev-stackexchange') THEN 1
+                                ELSE 2
+                            END ASC,
+                            total_chars DESC
+                        """,
+                        list(FUENTES_PUBLICAS_PESADAS),
                     ).fetchall()
-                    elegidos = [r for r in filas if str(r["doc_id"]) not in ya_destilados][:240]
-                    for r in elegidos:
+                    for r in filas:
                         did = str(r["doc_id"])
+                        if did in ya_destilados or did in ids_en_cola:
+                            continue
                         partes_txt = [
                             fr[0]
                             for fr in con_sq.execute(
@@ -943,18 +1154,22 @@ def modo_ciclo_24h(
                             if fr[0]
                         ]
                         texto_unido = "\n\n".join(partes_txt).strip()
-                        if len(texto_unido.split()) >= 35:
-                            candidatos.append(
-                                {
-                                    "doc_id": did,
-                                    "fuente": str(r["fuente"]),
-                                    "titulo": str(r["titulo"]),
-                                    "url": str(r["url"] or ""),
-                                    "licencia": str(r["licencia"] or "CC-BY-SA-4.0"),
-                                    "texto": texto_unido,
-                                }
-                            )
-                            ids_en_cola.add(did)
+                        if len(texto_unido.split()) < 35:
+                            continue
+                        cand = {
+                            "doc_id": did,
+                            "fuente": str(r["fuente"]),
+                            "titulo": str(r["titulo"]),
+                            "url": str(r["url"] or ""),
+                            "licencia": str(r["licencia"] or "CC-BY-SA-4.0"),
+                            "texto": texto_unido,
+                        }
+                        if not es_candidato_calidad_53(cand)[0]:
+                            continue
+                        candidatos.append(cand)
+                        ids_en_cola.add(did)
+                        if len(candidatos) >= 240:
+                            break
             except Exception:
                 pass
 
@@ -966,7 +1181,12 @@ def modo_ciclo_24h(
                     {"_id": 0, "doc_id": 1, "url": 1, "fuente": 1, "titulo": 1, "texto": 1, "licencia": 1},
                 ):
                     did_m = str(d.get("doc_id") or "")
-                    if did_m and did_m not in ya_destilados and did_m not in ids_en_cola and (d.get("texto") or "").strip():
+                    if (
+                        did_m
+                        and did_m not in ya_destilados
+                        and did_m not in ids_en_cola
+                        and es_candidato_calidad_53(d)[0]
+                    ):
                         candidatos.append(d)
                         ids_en_cola.add(did_m)
                         if len(candidatos) >= 160:
@@ -974,7 +1194,14 @@ def modo_ciclo_24h(
             except Exception:
                 pass
 
-        return ordenar_documentos_pesados(candidatos, ya_destilados)
+        # Ordenar por oleada (P1 -> P2 -> P3) manteniendo round-robin por fuente dentro de cada oleada
+        por_oleada: dict[int, list[dict]] = {}
+        for c in candidatos:
+            por_oleada.setdefault(prioridad_oleada_53(c), []).append(c)
+        orden_final: list[dict] = []
+        for oleada in sorted(por_oleada):
+            orden_final.extend(ordenar_documentos_pesados(por_oleada[oleada], ya_destilados))
+        return orden_final
 
     ya_destilados: set[str] = cargar_ya_destilados()
     enfriamientos: dict[str, float] = {}
